@@ -1,0 +1,7 @@
+obj64/
+*.o
+*.err
+*.log
+*.tar.gz
+*.tmp
+.DS_Store

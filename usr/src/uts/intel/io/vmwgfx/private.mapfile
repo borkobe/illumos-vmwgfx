@@ -1,0 +1,13 @@
+$mapfile_version 2
+
+SYMBOL_SCOPE {
+	global:
+		_pageshift		{ FLAGS = EXTERN };
+		memcmp			{ FLAGS = EXTERN };
+		ncpus			{ FLAGS = EXTERN };
+		rw_tryenter		{ FLAGS = EXTERN };
+		devmap_devmem_remap	{ FLAGS = EXTERN };
+		devmap_umem_remap	{ FLAGS = EXTERN };
+		servicing_interrupt	{ FLAGS = EXTERN };
+		getminor		{ FLAGS = EXTERN };
+};
