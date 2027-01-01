@@ -1605,6 +1605,7 @@ static const struct drm_driver driver = {
 	DRM_FACADE_DRIVER_VERSION,
 	.illumos_max_object_size = U64_MAX,
 	.illumos_lkms = &drm_kms_illumos_funcs,
+	.illumos_prime_lookup = vmw_illumos_prime_lookup,
 #endif
 	.driver_features =
 	DRIVER_MODESET | DRIVER_RENDER | DRIVER_ATOMIC | DRIVER_GEM | DRIVER_CURSOR_HOTSPOT,

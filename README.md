@@ -5,19 +5,27 @@ Proof-of-concept port of the Linux `vmwgfx` DRM/KMS/SVGA3D kernel driver to **Op
 ## What Works
 
 - Attaches to VMware SVGA II / SVGA3D (`pci15ad,405`) via `misc/drm_core`, `misc/linuxkpi`, `misc/drm_helpers`, `misc/drm_kms`, and `misc/gfx_private`.
-- Hardware-accelerated **SVGA3D / OpenGL 4.1** verified on OpenIndiana Hipster `2026.10` (`illumos-f0c8390bf3`, x86_64) with `libdrm 2.4.109` and `Mesa 21.3.9`.
+- Hardware-accelerated **SVGA3D / OpenGL 4.1** verified on OpenIndiana Hipster `2026.10` (`illumos-f0c8390bf3`, x86_64) with `libdrm` and `Mesa 21.3.9`.
+- **DRI3 3D** working end-to-end (kernel PRIME DMA-BUF export/import via `drm_core` + `vmwgfx_surface.c`, Xorg `vmware` DDX, and Mesa clients).
+- Working **synced/ungrabbed VMware hardware cursor** (`SVGA_CAP2_CURSOR_MOB`) shape updates across `left_ptr`, `xterm`, `hand2`, `watch`, resize arrows, etc.
+- `O(log n)` augmented RB-tree free-slot allocation in `linuxkpi`'s XArray/IDR (`lkpi_xarray.c`), eliminating `512–1024 us` linear-scan stalls per `vmw_execbuf_ioctl`.
 - Clean VKMS vblank timing (`guestinfo.vmwgfx.vkms_enable = "TRUE"`) without stalling damage-only updates or `vblank_mode=0` clients.
 - Zero `Failed to send message to host.` / `wrong cookie` errors after fixing the VMware hypercall register mapping.
 
-## Verified Benchmarks (`guestinfo.vmwgfx.vkms_enable = "TRUE"`)
+## Verified Benchmarks
 
 | Test | Result |
 | --- | --- |
 | `drmWaitVBlank` (60 cycles) | `60/60` in `1.000 s` (`59.98 Hz`, min `15.63` / avg `16.67` / max `17.68 ms`) |
+| `glxgears` (`vblank_mode=3`, DRI3) | `303 frames / 5.0 s = 60.487 FPS` |
+| `glxgears` (`vblank_mode=0`, DRI3) | `1353.381 FPS` (up from `1067.270 FPS` before `lkpi_xarray.c` fix) |
+| `lkpi_xa_find_free` (live) | `2–4 us` (down from `512–1024 us`) |
+| `vmw_execbuf_ioctl` (live) | `64–128 us` (down from `512–1024 us`) |
+| `xa_surface_handle` → `unref` → `GB_SURFACE_REF` | `100/100` pass, clean `dmesg` |
+| Hardware cursor test (5 shapes + 20 moves) | `16` MOB uploads across distinct shapes/hotspots, `32/32` unchanged moves skipped |
 | `gbench 300x300` (`vblank_mode=0`) | `1343.11 FPS` (`avg 0.53 ms`) |
 | `gbench 1280x720` (`vblank_mode=0`) | `1655.87 FPS` (`avg 0.60 ms`) |
 | `gbench 1280x720` (default) | `1422.85 FPS` (`avg 0.58 ms`) |
-| `glxgears` (`vblank_mode=0`) | `1243.100 FPS` |
 | `x11perf Scroll 500x500` | `24,500/s` (`0.0408 ms`) |
 | `x11perf ShmPutImage 500x500` | `17,200/s` (`0.0580 ms`) |
 
@@ -32,7 +40,17 @@ Proof-of-concept port of the Linux `vmwgfx` DRM/KMS/SVGA3D kernel driver to **Op
 3. **VKMS spinlock timeout & async flip (`usr/src/contrib/linux/drivers/gpu/drm/vmwgfx/vmwgfx_vkms.c`):**
    - Replaced the `ndelay(10)` + `total_delay += 10` loop in `vmw_vkms_modeset_lock()` / `_relaxed()` (which ran ~100x too long because `linuxkpi`'s `ndelay(10)` sleeps ~1000 ns) with a real `ktime_get_ns()` deadline + `cpu_relax()`.
    - Honored `crtc->state->async_flip` in `vmw_vkms_crtc_atomic_flush()`.
-4. **illumos integration layer (`usr/src/uts/intel/io/vmwgfx/`):**
+4. **DRI3 / PRIME DMA-BUF surface sharing (`usr/src/uts/common/drm/drm_drv.h`, `drm-core/`, `drm-facade*/`, `vmwgfx_drv.{c,h}`, `vmwgfx_surface.c`):**
+   - Added `illumos_prime_lookup` to `struct drm_driver` (`168 → 176` bytes) so `PRIME_HANDLE_TO_FD` can fall back from `gem.lookup()` to driver-managed objects (TTM user surfaces).
+   - Wrapped exported `ttm_base_object` surfaces in a cycle-free proxy GEM object (`vmw_illumos_prime_srf` with `.free` and `.illumos_umem`), keeping `user_srf->prime.base` alive after `xa_surface_unref()` until the DMA-BUF fd closes; `vmw_buffer_prime_to_surface_base()` imports the proxy directly.
+   - **Important:** Because `struct drm_driver` grows from `168` to `176` bytes, `linuxkpi` (`struct lkpi_drm_driver` embeds `struct drm_driver` before `link`), `drm_helpers`, `drm_core`, `drm_kms`, and `vmwgfx` must all be rebuilt together.
+5. **`O(log n)` XArray/IDR free-slot allocation (`usr/src/uts/common/io/linuxkpi/src/lkpi_xarray.c`):**
+   - Added an internal subtree node count (`xn_size`) maintained via `rb_insert_augmented` / `rb_erase_augmented` (zero `struct xarray` / `struct idr` ABI change; `linuxkpi.mapfile` is byte-identical).
+   - Replaced the linear `rb_next()` scan in `lkpi_xa_find_free()` with an overflow-free `O(log n)` search. Passed all `44/44` host tests (`1,521` checks) plus a 50,000-op randomized check and 20,000-entry benchmark (`184 ns` avg, `509 ns` with holes).
+6. **Synced/ungrabbed hardware cursor updates (`usr/src/contrib/linux/drivers/gpu/drm/vmwgfx/vmwgfx_cursor_plane.c`):**
+   - On illumos, `clean_record_shared_mapping_range()` in `vmwgfx_page_dirty.c` is stubbed to return `0`, so `vmw_bo_dirty_scan()` / `vmw_cursor_buffer_changed()` always returned `false` after the initial cursor upload, freezing VMware's hardware cursor shape.
+   - Added a spinlock-protected `#ifdef __illumos__` cache comparing the mapped cursor image (`bo`, dimensions, hotspot, and pixels up to `128×128×4` bytes) so shape changes re-upload `SVGA_REG_CURSOR_MOBID` while unchanged moves skip redundant uploads.
+7. **illumos integration layer (`usr/src/uts/intel/io/vmwgfx/`):**
    - `illumos/vmwgfx_illumos.c`, `illumos/vmwgfx_illumos_mmap.c`, `illumos/ttm_backup_illumos.c`
    - Minimal shim headers under `illumos/include/`
    - `config.h`, `private.mapfile`, and standalone `build-vmwgfx.sh` (compiles 52 objects and links `obj64/vmwgfx`)
@@ -40,10 +58,13 @@ Proof-of-concept port of the Linux `vmwgfx` DRM/KMS/SVGA3D kernel driver to **Op
 ## Repository Layout
 
 ```text
-usr/src/uts/intel/io/vmwgfx/               # illumos glue, shim headers, build script, mapfile
-usr/src/contrib/linux/drivers/gpu/drm/vmwgfx/  # Linux vmwgfx sources with __illumos__ and VKMS/KMS fixes
+usr/src/uts/common/drm/drm_drv.h               # illumos_prime_lookup hook (struct drm_driver = 176 B)
+usr/src/uts/common/io/drm/                     # Rust drm_core / drm-core / drm-facade PRIME fallback
+usr/src/uts/common/io/linuxkpi/src/lkpi_xarray.c  # O(log n) augmented RB-tree find_free
+usr/src/uts/intel/io/vmwgfx/                   # illumos glue, shim headers, build script, mapfile
+usr/src/contrib/linux/drivers/gpu/drm/vmwgfx/  # Linux vmwgfx sources with __illumos__, DRI3, cursor, VKMS/KMS fixes
 usr/src/contrib/linux/include/uapi/drm/vmwgfx_drm.h
-xorg/20-vmwgfx.conf                        # Sample Xorg config for vmware DDX + DRI
+xorg/20-vmwgfx.conf                            # Sample Xorg config for vmware DDX + DRI
 ```
 
 ## Base Revisions
@@ -57,11 +78,11 @@ This PoC was built and tested against:
 
 1. Build `illumos-drm` (and `illumos-ddi`) in `/export/src/illumos-drm` (with `ddi.mapfile` at `/export/src/gate/ddi.mapfile`).
 2. Overlay the `usr/` directory from this repository into `/export/src/illumos-drm/`.
-3. Build the kernel module:
+3. Rebuild `drm_core`, `linuxkpi`, `drm_helpers`, and `drm_kms` (required because `struct drm_driver` grew from `168` to `176` bytes), then build the `vmwgfx` kernel module:
    ```bash
    /export/src/illumos-drm/usr/src/uts/intel/io/vmwgfx/build-vmwgfx.sh
    ```
-4. Install into `/kernel/drv/amd64/vmwgfx`, register the PCI alias (`pci15ad,405`), copy `xorg/20-vmwgfx.conf` to `/etc/X11/xorg.conf.d/20-vmwgfx.conf`, and update the boot archive:
+4. Install the updated kernel modules (`drm_core`, `linuxkpi`, `drm_helpers`, `drm_kms`, and `/kernel/drv/amd64/vmwgfx`), register the PCI alias (`pci15ad,405`), copy `xorg/20-vmwgfx.conf` to `/etc/X11/xorg.conf.d/20-vmwgfx.conf`, and update the boot archive:
    ```bash
    cp /export/src/illumos-drm/usr/src/uts/intel/io/vmwgfx/obj64/vmwgfx /kernel/drv/amd64/vmwgfx
    chmod 755 /kernel/drv/amd64/vmwgfx
@@ -77,9 +98,12 @@ This PoC was built and tested against:
 ## Known Caveats & Next Steps for Upstreaming
 
 - Built out-of-tree via `build-vmwgfx.sh` against pinned `illumos-drm` / `illumos-ddi` commits rather than integrated into the main `illumos-drm` build system / IPS packaging.
+- **Client-side Mesa `21.3.9` DRI3 note:** `svga_get_param(PIPE_CAP_DMABUF)` returns `0`, causing `dri2_init_screen_extensions+0x1d7` in `vmwgfx_dri.so` to skip `drmGetCap(DRM_CAP_PRIME)` and fail with `imageFromFds image extension not found`. On Mesa `21.3.9`, patching that `jne` to `jmp` (or updating Mesa) enables client-side DRI3 without rebuilding Mesa; break any hardlink to `swrast_dri.so` / `kms_swrast_dri.so` first.
+- Keep `DirectPresents` disabled (default in `xorg/20-vmwgfx.conf`), as enabling it causes `Present readback error Invalid argument.` on STDU.
 - `asm/vmware.h` inline asm constraint names (`[clow]` / `[chigh]`) should be renamed to match the corrected register assignments for readability.
+- `vmwgfx_cursor_plane.c` caches up to `128×128×4` bytes as a workaround for stubbed PTE dirty-page tracking (`clean_record_shared_mapping_range()` in `vmwgfx_page_dirty.c`); proper dirty tracking would remove the need for the pixel cache.
 - Needs broader testing across VMware Workstation/Fusion/ESXi versions, multi-monitor layouts, suspend/resume, memory pressure, and newer Mesa/libdrm builds.
-- Userspace Xorg / `libdrm` / `xf86-video-vmware` / `libxatracker` pairing still needs clean packaging in `oi-userland` (currently tested with `libdrm 2.4.109` and `Mesa 21.3.9`).
+- Userspace Xorg / `libdrm` / `xf86-video-vmware` / `libxatracker` pairing still needs clean packaging in `oi-userland` (currently tested with `libdrm 2.4.134` and `Mesa 21.3.9`; `glxinfo` still reports hardcoded `Video memory: 1MB` in Mesa `21.3.9`).
 
 ## Licensing & Credits
 

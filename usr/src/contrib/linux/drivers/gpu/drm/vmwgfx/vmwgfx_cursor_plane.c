@@ -22,6 +22,62 @@
 #define VMW_CURSOR_SNOOP_WIDTH 64
 #define VMW_CURSOR_SNOOP_HEIGHT 64
 
+#ifdef __illumos__
+#define VMW_ILLUMOS_CURSOR_CACHE_MAX (128U * 128U * sizeof(u32))
+static DEFINE_SPINLOCK(vmw_illumos_cursor_lock);
+static bool vmw_illumos_cursor_valid;
+static struct vmw_bo *vmw_illumos_cursor_bo;
+static u32 vmw_illumos_cursor_w;
+static u32 vmw_illumos_cursor_h;
+static s32 vmw_illumos_cursor_hx;
+static s32 vmw_illumos_cursor_hy;
+static u32 vmw_illumos_cursor_size;
+static u8 vmw_illumos_cursor_img[VMW_ILLUMOS_CURSOR_CACHE_MAX];
+
+static void vmw_illumos_cursor_cache_record(struct vmw_bo *bo, const void *img,
+					    u32 w, u32 h, s32 hx, s32 hy)
+{
+	const u64 sz = (u64)w * h * sizeof(u32);
+
+	spin_lock(&vmw_illumos_cursor_lock);
+	if (img && sz > 0 && sz <= VMW_ILLUMOS_CURSOR_CACHE_MAX) {
+		memcpy(vmw_illumos_cursor_img, img, (size_t)sz);
+		vmw_illumos_cursor_bo = bo;
+		vmw_illumos_cursor_w = w;
+		vmw_illumos_cursor_h = h;
+		vmw_illumos_cursor_hx = hx;
+		vmw_illumos_cursor_hy = hy;
+		vmw_illumos_cursor_size = (u32)sz;
+		vmw_illumos_cursor_valid = true;
+	} else {
+		vmw_illumos_cursor_valid = false;
+	}
+	spin_unlock(&vmw_illumos_cursor_lock);
+}
+
+static bool vmw_illumos_cursor_cache_changed(struct vmw_bo *bo, const void *img,
+					     u32 w, u32 h, s32 hx, s32 hy)
+{
+	const u64 sz = (u64)w * h * sizeof(u32);
+	bool changed;
+
+	if (!img || sz == 0 || sz > VMW_ILLUMOS_CURSOR_CACHE_MAX)
+		return true;
+
+	spin_lock(&vmw_illumos_cursor_lock);
+	changed = !(vmw_illumos_cursor_valid &&
+		    vmw_illumos_cursor_bo == bo &&
+		    vmw_illumos_cursor_w == w &&
+		    vmw_illumos_cursor_h == h &&
+		    vmw_illumos_cursor_hx == hx &&
+		    vmw_illumos_cursor_hy == hy &&
+		    vmw_illumos_cursor_size == (u32)sz &&
+		    memcmp(vmw_illumos_cursor_img, img, (size_t)sz) == 0);
+	spin_unlock(&vmw_illumos_cursor_lock);
+	return changed;
+}
+#endif
+
 struct vmw_svga_fifo_cmd_define_cursor {
 	u32 cmd;
 	SVGAFifoCmdDefineAlphaCursor cursor;
@@ -131,6 +187,12 @@ static void vmw_cursor_update_mob(struct vmw_private *vmw,
 
 	memcpy(header + 1, image, image_size);
 	vmw_write(vmw, SVGA_REG_CURSOR_MOBID, vmw_bo_mobid(vps->cursor.mob));
+#ifdef __illumos__
+	vmw_illumos_cursor_cache_record(bo, image, vps->base.crtc_w,
+					vps->base.crtc_h,
+					alpha_header->hotspotX,
+					alpha_header->hotspotY);
+#endif
 
 	vmw_bo_unmap(bo);
 	vmw_bo_unmap(vps->cursor.mob);
@@ -414,6 +476,12 @@ void vmw_cursor_plane_destroy(struct drm_plane *plane)
 	for (i = 0; i < ARRAY_SIZE(vcp->cursor_mobs); i++)
 		vmw_cursor_mob_destroy(&vcp->cursor_mobs[i]);
 
+#ifdef __illumos__
+	spin_lock(&vmw_illumos_cursor_lock);
+	vmw_illumos_cursor_valid = false;
+	vmw_illumos_cursor_bo = NULL;
+	spin_unlock(&vmw_illumos_cursor_lock);
+#endif
 	drm_plane_cleanup(plane);
 }
 
@@ -501,6 +569,15 @@ vmw_cursor_buffer_changed(struct vmw_plane_state *new_vps,
 	if (new_bo) {
 		if (!old_bo) {
 			return true;
+#ifdef __illumos__
+		} else {
+			return vmw_illumos_cursor_cache_changed(
+			    new_bo, new_bo->map.virtual,
+			    new_vps->base.crtc_w, new_vps->base.crtc_h,
+			    new_vps->cursor.legacy.hotspot_x + new_vps->base.hotspot_x,
+			    new_vps->cursor.legacy.hotspot_y + new_vps->base.hotspot_y);
+		}
+#else
 		} else if (new_bo->dirty) {
 			vmw_bo_dirty_scan(new_bo);
 			dirty = vmw_bo_is_dirty(new_bo);
@@ -560,6 +637,7 @@ vmw_cursor_buffer_changed(struct vmw_plane_state *new_vps,
 			return changed;
 		}
 		return false;
+#endif
 	}
 
 	return false;
@@ -814,6 +892,13 @@ vmw_cursor_plane_atomic_update(struct drm_plane *plane,
 						   vps->base.crtc_h,
 						   vps->base.hotspot_x,
 						   vps->base.hotspot_y);
+#ifdef __illumos__
+			vmw_illumos_cursor_cache_record(bo, bo->map.virtual,
+							vps->base.crtc_w,
+							vps->base.crtc_h,
+							vps->base.hotspot_x,
+							vps->base.hotspot_y);
+#endif
 		break;
 	case VMW_CURSOR_UPDATE_NONE:
 		/* do nothing */
