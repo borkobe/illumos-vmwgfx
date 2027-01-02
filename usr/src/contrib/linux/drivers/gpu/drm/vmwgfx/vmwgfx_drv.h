@@ -1101,9 +1101,6 @@ extern const struct dma_buf_ops vmw_prime_dmabuf_ops;
 extern int vmw_prime_fd_to_handle(struct drm_device *dev,
 				  struct drm_file *file_priv,
 				  int fd, u32 *handle);
-extern struct drm_gem_object *vmw_illumos_prime_lookup(struct drm_device *dev,
-							struct drm_file *file_priv,
-							uint32_t handle);
 extern int vmw_prime_handle_to_fd(struct drm_device *dev,
 				  struct drm_file *file_priv,
 				  uint32_t handle, uint32_t flags,

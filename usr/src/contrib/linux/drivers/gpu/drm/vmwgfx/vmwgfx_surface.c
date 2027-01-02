@@ -933,88 +933,6 @@ u32 vmw_lookup_surface_handle_for_buffer(struct vmw_private *vmw,
 	return surf_handle;
 }
 
-#ifdef __illumos__
-#include <linux/dma-buf.h>
-
-/*
- * Proxy GEM object that keeps the exported surface (ttm_base_object) alive
- * for the lifetime of the DMA-BUF fd without creating a BO->surface cycle.
- * Matches Linux ttm_prime_handle_to_fd() semantics when a caller unrefs its
- * surface handle immediately after exporting the fd (as xf86-video-vmware's
- * DRI3 self-test does).
- */
-struct vmw_illumos_prime_srf {
-	struct drm_gem_object base;
-	struct ttm_base_object *srf_base;
-};
-
-static void vmw_illumos_prime_srf_free(struct drm_gem_object *gobj)
-{
-	struct vmw_illumos_prime_srf *ps =
-	    container_of(gobj, struct vmw_illumos_prime_srf, base);
-
-	if (ps->srf_base)
-		ttm_base_object_unref(&ps->srf_base);
-	drm_gem_object_release(&ps->base);
-	kfree(ps);
-}
-
-static void *vmw_illumos_prime_srf_umem(struct drm_gem_object *gobj)
-{
-	return NULL;
-}
-
-static const struct drm_gem_object_funcs vmw_illumos_prime_srf_funcs = {
-	.free = vmw_illumos_prime_srf_free,
-	.illumos_umem = vmw_illumos_prime_srf_umem,
-};
-
-struct drm_gem_object *vmw_illumos_prime_lookup(struct drm_device *dev,
-						struct drm_file *file_priv,
-						uint32_t handle)
-{
-	struct ttm_object_file *tfile = vmw_fpriv(file_priv)->tfile;
-	struct ttm_base_object *base;
-	struct vmw_user_surface *user_srf;
-	struct vmw_illumos_prime_srf *ps;
-	size_t size;
-	int ret;
-
-	base = ttm_base_object_lookup(tfile, handle);
-	if (!base)
-		return ERR_PTR(-ENOENT);
-	if (ttm_base_object_type(base) != VMW_RES_SURFACE) {
-		ttm_base_object_unref(&base);
-		return ERR_PTR(-ENOENT);
-	}
-	if (!base->shareable) {
-		ttm_base_object_unref(&base);
-		return ERR_PTR(-EPERM);
-	}
-	user_srf = container_of(base, struct vmw_user_surface, prime.base);
-	size = user_srf->srf.res.guest_memory_bo ?
-	    user_srf->srf.res.guest_memory_bo->tbo.base.size : PAGE_SIZE;
-	if (size == 0)
-		size = PAGE_SIZE;
-	size = ALIGN(size, PAGE_SIZE);
-
-	ps = kzalloc(sizeof(*ps), GFP_KERNEL);
-	if (!ps) {
-		ttm_base_object_unref(&base);
-		return ERR_PTR(-ENOMEM);
-	}
-	ps->base.funcs = &vmw_illumos_prime_srf_funcs;
-	ps->srf_base = base;
-	ret = drm_illumos_gem_private_object_init_retained_resv(dev, &ps->base, size);
-	if (ret) {
-		ttm_base_object_unref(&ps->srf_base);
-		kfree(ps);
-		return ERR_PTR(ret);
-	}
-	return &ps->base;
-}
-#endif
-
 static int vmw_buffer_prime_to_surface_base(struct vmw_private *dev_priv,
 					    struct drm_file *file_priv,
 					    u32 fd, u32 *handle,
@@ -1027,39 +945,10 @@ static int vmw_buffer_prime_to_surface_base(struct vmw_private *dev_priv,
 	int ret;
 
 #ifdef __illumos__
-	{
-		struct dma_buf *dbuf = dma_buf_get((int)fd);
-		struct drm_gem_object *gobj;
-		if (IS_ERR(dbuf))
-			return PTR_ERR(dbuf);
-		gobj = drm_gem_prime_import(&dev_priv->drm, dbuf);
-		dma_buf_put(dbuf);
-		if (IS_ERR(gobj))
-			return PTR_ERR(gobj);
-		if (gobj->funcs == &vmw_illumos_prime_srf_funcs) {
-			struct vmw_illumos_prime_srf *ps =
-			    container_of(gobj, struct vmw_illumos_prime_srf, base);
-			base = ps->srf_base;
-			if (!base || !kref_get_unless_zero(&base->refcount)) {
-				drm_gem_object_put(gobj);
-				return -EINVAL;
-			}
-			drm_gem_object_put(gobj);
-			ret = ttm_ref_object_add(tfile, base, NULL, false);
-			if (ret) {
-				ttm_base_object_unref(&base);
-				return ret;
-			}
-			*handle = (u32)base->handle;
-			*base_p = base;
-			return 0;
-		}
-		bo = to_vmw_bo(gobj);
-		*handle = 0;
-		ret = 0;
-	}
+	ret = -ENOTSUP;
 #else
 	ret = drm_gem_prime_fd_to_handle(&dev_priv->drm, file_priv, fd, handle);
+#endif
 	if (ret) {
 		drm_warn(&dev_priv->drm,
 			 "Wasn't able to find user buffer for fd = %u.\n", fd);
@@ -1072,7 +961,6 @@ static int vmw_buffer_prime_to_surface_base(struct vmw_private *dev_priv,
 			 "Wasn't able to lookup user buffer for handle = %u.\n", *handle);
 		return ret;
 	}
-#endif
 
 	user_srf = vmw_lookup_user_surface_for_buffer(dev_priv, bo, *handle);
 	if (WARN_ON(!user_srf)) {
