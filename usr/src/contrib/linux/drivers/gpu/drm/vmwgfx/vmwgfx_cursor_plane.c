@@ -154,10 +154,18 @@ vmw_cursor_update_type(struct vmw_private *vmw, struct vmw_plane_state *vps)
 		return VMW_CURSOR_UPDATE_LEGACY;
 
 	if (vmw->has_mob) {
+#ifdef __illumos__
+		/*
+		 * Send SVGA_CMD_DEFINE_ALPHA_CURSOR over the command stream
+		 * instead of reusing SVGA_REG_CURSOR_MOBID with a single MOB.
+		 */
+		return VMW_CURSOR_UPDATE_GB_ONLY;
+#else
 		if ((vmw->capabilities2 & SVGA_CAP2_CURSOR_MOB) != 0)
 			return VMW_CURSOR_UPDATE_MOB;
 		else
 			return VMW_CURSOR_UPDATE_GB_ONLY;
+#endif
 	}
 	drm_warn_once(&vmw->drm, "Unknown Cursor Type!\n");
 	return VMW_CURSOR_UPDATE_NONE;
@@ -886,19 +894,21 @@ vmw_cursor_plane_atomic_update(struct drm_plane *plane,
 		break;
 	case VMW_CURSOR_UPDATE_GB_ONLY:
 		bo = vmw_user_object_buffer(&vps->uo);
-		if (bo)
+		if (bo && bo->map.virtual) {
+			s32 hx = vps->cursor.legacy.hotspot_x + vps->base.hotspot_x;
+			s32 hy = vps->cursor.legacy.hotspot_y + vps->base.hotspot_y;
+
 			vmw_send_define_cursor_cmd(dev_priv, bo->map.virtual,
 						   vps->base.crtc_w,
 						   vps->base.crtc_h,
-						   vps->base.hotspot_x,
-						   vps->base.hotspot_y);
+						   hx, hy);
 #ifdef __illumos__
 			vmw_illumos_cursor_cache_record(bo, bo->map.virtual,
 							vps->base.crtc_w,
 							vps->base.crtc_h,
-							vps->base.hotspot_x,
-							vps->base.hotspot_y);
+							hx, hy);
 #endif
+		}
 		break;
 	case VMW_CURSOR_UPDATE_NONE:
 		/* do nothing */

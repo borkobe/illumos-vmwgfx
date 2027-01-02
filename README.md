@@ -7,7 +7,7 @@ Proof-of-concept port of the Linux `vmwgfx` DRM/KMS/SVGA3D kernel driver to **Op
 - Attaches to VMware SVGA II / SVGA3D (`pci15ad,405`) via `misc/drm_core`, `misc/linuxkpi`, `misc/drm_helpers`, `misc/drm_kms`, and `misc/gfx_private`.
 - Hardware-accelerated **SVGA3D / OpenGL 4.1** verified on OpenIndiana Hipster `2026.10` (`illumos-f0c8390bf3`, x86_64) with `libdrm` and `Mesa 21.3.9`.
 - **DRI3 3D** working end-to-end (kernel PRIME DMA-BUF export/import via `drm_core` + `vmwgfx_surface.c`, Xorg `vmware` DDX, and Mesa clients).
-- Working **synced/ungrabbed VMware hardware cursor** (`SVGA_CAP2_CURSOR_MOB`) shape updates across `left_ptr`, `xterm`, `hand2`, `watch`, resize arrows, etc.
+- Working **synced/ungrabbed VMware hardware cursor** (`SVGA_CMD_DEFINE_ALPHA_CURSOR`) shape updates across `left_ptr`, `xterm`, `hand2`, `watch`, resize arrows, etc.
 - `O(log n)` augmented RB-tree free-slot allocation in `linuxkpi`'s XArray/IDR (`lkpi_xarray.c`), eliminating `512–1024 us` linear-scan stalls per `vmw_execbuf_ioctl`.
 - Clean VKMS vblank timing (`guestinfo.vmwgfx.vkms_enable = "TRUE"`) without stalling damage-only updates or `vblank_mode=0` clients.
 - Zero `Failed to send message to host.` / `wrong cookie` errors after fixing the VMware hypercall register mapping.
@@ -22,7 +22,7 @@ Proof-of-concept port of the Linux `vmwgfx` DRM/KMS/SVGA3D kernel driver to **Op
 | `lkpi_xa_find_free` (live) | `2–4 us` (down from `512–1024 us`) |
 | `vmw_execbuf_ioctl` (live) | `64–128 us` (down from `512–1024 us`) |
 | `xa_surface_handle` → `unref` → `GB_SURFACE_REF` | `100/100` pass, clean `dmesg` |
-| Hardware cursor test (5 shapes + 20 moves) | `16` MOB uploads across distinct shapes/hotspots, `32/32` unchanged moves skipped |
+| Hardware cursor test (5 shapes + 20 moves) | `16` `SVGA_CMD_DEFINE_ALPHA_CURSOR` command-buffer commits across distinct shapes/hotspots |
 | `gbench 300x300` (`vblank_mode=0`) | `1343.11 FPS` (`avg 0.53 ms`) |
 | `gbench 1280x720` (`vblank_mode=0`) | `1655.87 FPS` (`avg 0.60 ms`) |
 | `gbench 1280x720` (default) | `1422.85 FPS` (`avg 0.58 ms`) |
@@ -49,7 +49,8 @@ Proof-of-concept port of the Linux `vmwgfx` DRM/KMS/SVGA3D kernel driver to **Op
    - Replaced the linear `rb_next()` scan in `lkpi_xa_find_free()` with an overflow-free `O(log n)` search. Passed all `44/44` host tests (`1,521` checks) plus a 50,000-op randomized check and 20,000-entry benchmark (`184 ns` avg, `509 ns` with holes).
 6. **Synced/ungrabbed hardware cursor updates (`usr/src/contrib/linux/drivers/gpu/drm/vmwgfx/vmwgfx_cursor_plane.c`):**
    - On illumos, `clean_record_shared_mapping_range()` in `vmwgfx_page_dirty.c` is stubbed to return `0`, so `vmw_bo_dirty_scan()` / `vmw_cursor_buffer_changed()` always returned `false` after the initial cursor upload, freezing VMware's hardware cursor shape.
-   - Added a spinlock-protected `#ifdef __illumos__` cache comparing the mapped cursor image (`bo`, dimensions, hotspot, and pixels up to `128×128×4` bytes) so shape changes re-upload `SVGA_REG_CURSOR_MOBID` while unchanged moves skip redundant uploads.
+   - Added a spinlock-protected `#ifdef __illumos__` cache comparing the mapped cursor image (`bo`, dimensions, hotspot, and pixels up to `128×128×4` bytes) so shape changes re-upload while unchanged moves skip redundant uploads.
+   - Forced `VMW_CURSOR_UPDATE_GB_ONLY` under `#ifdef __illumos__` to send `SVGA_CMD_DEFINE_ALPHA_CURSOR` over the command stream instead of reusing `SVGA_REG_CURSOR_MOBID` with a single MOB, and added `bo->map.virtual` guard plus `vps->cursor.legacy.hotspot_{x,y}` handling in that branch.
 7. **illumos integration layer (`usr/src/uts/intel/io/vmwgfx/`):**
    - `illumos/vmwgfx_illumos.c`, `illumos/vmwgfx_illumos_mmap.c`, `illumos/ttm_backup_illumos.c`
    - Minimal shim headers under `illumos/include/`
